@@ -1,4 +1,4 @@
-"""PQC-Atlas detector rules, v2. One finding per (file, algorithm), with match counts."""
+"""PQC-Atlas detector rules, v3. One finding per (file, algorithm), with evidence classification."""
 import re, hashlib
 
 I = re.I
@@ -18,7 +18,7 @@ RULES = [
  ("DSA","vulnerable","signing", re.compile(r"\bDSA_generate|getInstance\(\s*\"DSA\"|dsa\.generate_private_key")),
  ("Ed25519","vulnerable","signing", re.compile(r"\bEd25519\b|ed25519[._]", I)),
  ("X25519","vulnerable","key_exchange", re.compile(r"\bX25519\b|x25519[._]|\bCurve25519\b", I)),
- ("AES","symmetric","encryption", re.compile(r"\bAES[-_]?(128|192|256)\b|AES\.new\(|\"AES/")),
+ ("AES","symmetric","encryption", re.compile(r"\bAES[-_]?(128|192|256)\b|AES\.new\(|\"AES/(?!EBU)")),
 ]
 HYBRID_SUPPRESSES = {"X25519","ECDH","EC-generic","ML-KEM"}
 
@@ -33,31 +33,92 @@ LIBS = {k: re.compile(v) for k, v in {
 VENDORED = re.compile(r"(^|/)(vendor|third[_-]?party|3rdparty|external|extern|deps|node_modules|contrib)(/|$)", I)
 CRYPTO_IMPL = re.compile(r"openssl|libressl|boringssl|mbedtls|wolfssl|libsodium|liboqs|pqclean|bouncycastle|botan|gnutls|libgcrypt|cryptopp|pycryptodome|rustcrypto|\bnss\b|tomcrypt|tommath", I)
 
+
 HASH_COMMENT_LANGS = {"Python"}
 
-def _is_comment(s, lang):
-    if lang in HASH_COMMENT_LANGS: return s.startswith("#")
-    return s.startswith(("//", "/*", "*"))
+def _string_spans(line):
+    spans, i, n = [], 0, len(line)
+    while i < n:
+        ch = line[i]
+        if ch in "\"'`":
+            j = i + 1
+            while j < n and line[j] != ch:
+                j += 2 if line[j] == "\\" else 1
+            spans.append((i, min(j, n))); i = j + 1
+        else:
+            i += 1
+    return spans
+
+def _strip_trailing_comment(line, lang):
+    spans = _string_spans(line)
+    def in_str(p): return any(a <= p <= b for a, b in spans)
+    if lang in HASH_COMMENT_LANGS:
+        for m in re.finditer(r"#", line):
+            if not in_str(m.start()): return line[:m.start()]
+    else:
+        for m in re.finditer(r"//|/\*", line):
+            if not in_str(m.start()) and (m.start() == 0 or line[m.start()-1] != ":"):
+                return line[:m.start()]
+    return line
+
+PEM = re.compile(r"-----BEGIN")
+IMPORT_LINE = re.compile(r"""^\s*((import|from|use|require|#include|extern crate|mod|pub mod|pub use)\b|(import\s+)?([\w.]+\s+)?"[^"\s]+"\s*,?\s*$)""")
+TEXT_KW = re.compile(r"""(\bprint\w*|\bfprintf|\bputs|\blog(ger|ging)?\b|\bLOG\w*|\bconsole\.\w+|\becho\b|\bfmt\.\w+|\berrors?\.(New|Wrap\w*)|\braise\b|\bthrow\b|\bpanic\b|\bassert\w*|\bFatal\w*|\bWarn\w*|\bError\w*|\bformat!|\w+!\(|\bbail!|\bdescribe\b|\bit\b|\btest\b|\bBIO_printf|\bCRYPT_INFO|\bSo\b|\bDescription\b|\bShort\b|\bLong\b|\btitle\b|\babout\b|\bhelp\b|\bmessage\b|\bmsg\b|\btest_desc\b|\bbench_function\b|\bflag\.(String|Int|Bool)|\.Name)\s*[(:=!]""", re.I)
+DOC_LINE = re.compile(r"^\s*(:param|@param|@return|[-*]\s+[A-Z])")
+FUNCTIONAL = re.compile(r"\w*(getInstance|new|init|create|generate|cipher|cmac|algorithm|key_store|alias)\w*\(\s*(\w+\s*,\s*)?[\"']", re.I)
+ENUM_LINE = re.compile(r"^\s*([A-Za-z_]*[A-Z0-9_]+)\s*(=\s*\d+|:\s*\d+)\s*,?\s*$|\benum\b")
+TABLE_LINE = re.compile(r"^\s*(\{.*\"[^\"]*\".*\}\s*,?|REC\(.*)$")
+CODE_PUNCT = re.compile(r"[(){}\[\];=<>]")
+
+def _evidence(line, pos, spans):
+    if PEM.search(line): return "pem"
+    in_str = any(a <= pos <= b for a, b in spans)
+    if not in_str:
+        if ENUM_LINE.search(line) or TABLE_LINE.search(line): return "constant"
+        if DOC_LINE.search(line): return "text"
+        if not CODE_PUNCT.search(line) and len(line.split()) >= 5: return "text"
+        return "code"
+    if IMPORT_LINE.search(line): return "code"
+    if TEXT_KW.search(line): return "text"
+    if FUNCTIONAL.search(line): return "code"
+    return "constant"
 
 def scan_file(text, lang, repo_id, path, file_id):
     libs = ";".join(k for k, r in LIBS.items() if r.search(text)) or "unknown"
     vendored = bool(VENDORED.search(path))
     impl = bool(CRYPTO_IMPL.search(repo_id) or CRYPTO_IMPL.search(path))
+    phash = hashlib.sha256(path.encode()).hexdigest()[:16]
     agg = {}
-    for lineno, line in enumerate(text.splitlines(), 1):
-        s = line.strip()
-        if not s or _is_comment(s, lang): continue
-        hits = [(a, st, u) for a, st, u, rx in RULES if rx.search(line)]
-        if any(a == "Hybrid-PQ" for a, _, _ in hits):
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        if len(raw) > 2000: continue                      # minified or generated blob
+        s = raw.strip()
+        if not s: continue
+        if (s.startswith("#") if lang in HASH_COMMENT_LANGS else s.startswith(("//", "/*", "*"))): continue
+        line = _strip_trailing_comment(s, lang)
+        if not line.strip(): continue
+        spans = _string_spans(line)
+        hits = [(a, st, u, rx.search(line)) for a, st, u, rx in RULES]
+        hits = [(a, st, u, m) for a, st, u, m in hits if m]
+        if any(a == "Hybrid-PQ" for a, _, _, _ in hits):
             hits = [h for h in hits if h[0] not in HYBRID_SUPPRESSES]
-        for a, st, u in hits:
+        for a, st, u, m in hits:
+            ev = _evidence(line, m.start(), spans)
             d = agg.get(a)
             if d is None:
                 ks = KEYSIZE.search(line); cv = CURVE.search(line)
-                d = agg[a] = dict(repo_id=repo_id, file_id=file_id, file_path_hash=hashlib.sha256(path.encode()).hexdigest()[:16],
-                    language=lang, library=libs, algorithm=a, usage=u, quantum_status=st,
-                    key_size=int(ks.group(1)) if ks and a == "RSA" else None,
-                    curve=cv.group(1) if cv else None, first_line=lineno, n_matches=0,
-                    is_vendored=vendored, is_crypto_impl=impl, snippet_audit_only=s[:200])
-            d["n_matches"] += 1
-    return list(agg.values())
+                d = agg[a] = dict(repo_id=repo_id, file_id=file_id, file_path_hash=phash, language=lang, library=libs,
+                    algorithm=a, usage=u, quantum_status=st, key_size=None, curve=None, first_line=lineno,
+                    n_matches=0, n_code=0, n_text=0, n_constant=0, n_pem=0, evidence="",
+                    is_vendored=vendored, is_crypto_impl=impl, snippet_audit_only=s[:200], _has_code=False)
+            d["n_matches"] += 1; d["n_" + ev if ev != "code" else "n_code"] += 1
+            if ev == "code" and not d["_has_code"]:       # prefer the first code line as the representative
+                ks = KEYSIZE.search(line); cv = CURVE.search(line)
+                d.update(first_line=lineno, snippet_audit_only=s[:200], _has_code=True)
+                if ks and a == "RSA": d["key_size"] = int(ks.group(1))
+                if cv: d["curve"] = cv.group(1)
+    out = []
+    for d in agg.values():
+        d.pop("_has_code")
+        d["evidence"] = "code" if d["n_code"] else max(("constant","text","pem"), key=lambda k: d["n_"+k])
+        out.append(d)
+    return out
