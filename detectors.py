@@ -1,12 +1,12 @@
-"""PQC-Atlas detector rules, v3. One finding per (file, algorithm), with evidence classification."""
+"""PQC-Atlas detector rules, v4. One finding per (file, algorithm), with evidence classification."""
 import re, hashlib
 
 I = re.I
 # Ordered list: (algorithm, quantum_status, usage, compiled regex)
 RULES = [
  ("Hybrid-PQ","hybrid","key_exchange", re.compile(r"X25519_?MLKEM768|X25519_?Kyber768|SecP256r1MLKEM768|SecP384r1MLKEM1024", I)),
- ("ML-KEM","safe","key_exchange", re.compile(r"\bML[-_]?KEM\b|\bmlkem|\bkyber[-_]?(512|768|1024)\b|crystals[-_ ]?kyber|pqcrystals_kyber|OQS_KEM_alg_kyber", I)),
- ("ML-DSA","safe","signing", re.compile(r"\bML[-_]?DSA\b|\bmldsa|\bdilithium[-_]?[2-5]\b|crystals[-_ ]?dilithium|pqcrystals_dilithium|OQS_SIG_alg_dilithium", I)),
+ ("ML-KEM","safe","key_exchange", re.compile(r"\bML[-_]?KEM\b|mlkem|kyber[-_]?(512|768|1024)\b|crystals[-_ ]?kyber|pqcrystals_kyber|OQS_KEM_alg_kyber", I)),
+ ("ML-DSA","safe","signing", re.compile(r"\bML[-_]?DSA\b|mldsa|dilithium[-_]?[2-5]\b|crystals[-_ ]?dilithium|pqcrystals_dilithium|OQS_SIG_alg_dilithium", I)),
  ("SLH-DSA","safe","signing", re.compile(r"\bSLH[-_]?DSA\b|sphincs", I)),
  ("Falcon/FN-DSA","safe","signing", re.compile(r"\bFalcon[-_]?(512|1024)\b|\bFN[-_]?DSA\b", I)),
  ("liboqs","safe","library", re.compile(r"\bliboqs\b|\boqs\.|\bOQS_(KEM|SIG)_")),
@@ -32,6 +32,7 @@ LIBS = {k: re.compile(v) for k, v in {
 
 VENDORED = re.compile(r"(^|/)(vendor|third[_-]?party|3rdparty|external|extern|deps|node_modules|contrib)(/|$)", I)
 CRYPTO_IMPL = re.compile(r"openssl|libressl|boringssl|mbedtls|wolfssl|libsodium|liboqs|pqclean|bouncycastle|botan|gnutls|libgcrypt|cryptopp|pycryptodome|rustcrypto|\bnss\b|tomcrypt|tommath", I)
+
 
 
 HASH_COMMENT_LANGS = {"Python"}
@@ -61,27 +62,51 @@ def _strip_trailing_comment(line, lang):
                 return line[:m.start()]
     return line
 
-PEM = re.compile(r"-----BEGIN")
-IMPORT_LINE = re.compile(r"""^\s*((import|from|use|require|#include|extern crate|mod|pub mod|pub use)\b|(import\s+)?([\w.]+\s+)?"[^"\s]+"\s*,?\s*$)""")
-TEXT_KW = re.compile(r"""(\bprint\w*|\bfprintf|\bputs|\blog(ger|ging)?\b|\bLOG\w*|\bconsole\.\w+|\becho\b|\bfmt\.\w+|\berrors?\.(New|Wrap\w*)|\braise\b|\bthrow\b|\bpanic\b|\bassert\w*|\bFatal\w*|\bWarn\w*|\bError\w*|\bformat!|\w+!\(|\bbail!|\bdescribe\b|\bit\b|\btest\b|\bBIO_printf|\bCRYPT_INFO|\bSo\b|\bDescription\b|\bShort\b|\bLong\b|\btitle\b|\babout\b|\bhelp\b|\bmessage\b|\bmsg\b|\btest_desc\b|\bbench_function\b|\bflag\.(String|Int|Bool)|\.Name)\s*[(:=!]""", re.I)
-DOC_LINE = re.compile(r"^\s*(:param|@param|@return|[-*]\s+[A-Z])")
+PEM = re.compile(r"-----(BEGIN|END)|^\s*(DEK-Info|Proc-Type)\b")
+IMPORT_LINE = re.compile(r"""^\s*((import|from|use|#include|extern crate|mod|pub mod|pub use)\b|require\s*\(|(const|var|let)\s+\w+\s*=\s*require\s*\(|(import\s+)?([\w.]+\s+)?"[^"\s]*[/.][^"\s]*"\s*$)""")
+TEXT_KW = re.compile(r"""(\bprint\w*|\bfprintf|\bputs|\blog(ger|ging)?\b|\bLOG\w*|\bconsole\.\w+|\becho\b|\bfmt\.\w+|\berrors?\.(New|Wrap\w*)|\braise\b|\bthrow\b|\bpanic\b|\bassert\w*|\bFatal\w*|\bWarn\w*|\bError\w*|\bformat!|\w+!\(|\bbail!|\bdescribe\b|\bit\b|\btest\b|\bBIO_printf|\bCRYPT_INFO|\bSo\b|\bDescription\b|\bShort\b|\bLong\b|\btitle\b|\babout\b|\bhelp\b|\bmessage\b|\bmsg\b|\btest_desc\b|\bbench_function\b|\bflag\.(String|Int|Bool)|\.Name|\bOC_DBG|\bDEBUG\w*)\s*[(:=!]""", re.I)
+TEST_ASSERT = re.compile(r"\b(assert|require|expect)\w*\s*[.(]", re.I)
+DOC_LINE = re.compile(r"^\s*(:param|@param|@return|[-*]\s+[A-Z]|#\[doc\b)")
 FUNCTIONAL = re.compile(r"\w*(getInstance|new|init|create|generate|cipher|cmac|algorithm|key_store|alias)\w*\(\s*(\w+\s*,\s*)?[\"']", re.I)
 ENUM_LINE = re.compile(r"^\s*([A-Za-z_]*[A-Z0-9_]+)\s*(=\s*\d+|:\s*\d+)\s*,?\s*$|\benum\b")
 TABLE_LINE = re.compile(r"^\s*(\{.*\"[^\"]*\".*\}\s*,?|REC\(.*)$")
-CODE_PUNCT = re.compile(r"[(){}\[\];=<>]")
+BARE_IDENT = re.compile(r"^\s*\w+\s*[,;]?\s*$")                       # a lone name: list or enum entry
+TUPLE_VARIANT = re.compile(r"^\s*[A-Z]\w*\(\s*[\w:]+\s*\)\s*,?\s*$")      # Enum variant with payload
+PATH_STRING = re.compile(r"[\w./@+-]+\.(c|h|cc|cpp|hpp|rs|go|py|java|js|ts|cs)")
+CONST_DEF = re.compile(r"^\s*(?:(?:pub|public|private|static|final|const)(?:\([\w:]+\))?\s+)+[A-Z][A-Z0-9_]*\s*(?::[^=]*)?=\s*[\"'\d]")
+CJK = re.compile(r"[\u4e00-\u9fff]")
+CODE_PUNCT = re.compile(r"[(){};=<>]")
+_RANK = {"code": 3, "constant": 2, "text": 1, "pem": 0}
 
-def _evidence(line, pos, spans):
+def _one(line, m, spans):
+    pos = m.start()
     if PEM.search(line): return "pem"
-    in_str = any(a <= pos <= b for a, b in spans)
-    if not in_str:
-        if ENUM_LINE.search(line) or TABLE_LINE.search(line): return "constant"
+    span = next(((a, b) for a, b in spans if a <= pos <= b), None)
+    if span is None:
+        if ENUM_LINE.search(line) or TABLE_LINE.search(line) or BARE_IDENT.search(line) or TUPLE_VARIANT.search(line): return "constant"
+        decl = re.compile(r"^\s*(?:(?:var|let|const|static|final|pub|public|private)\s+)*" + re.escape(m.group(0)) +
+                          r"\s*(?:\w+\s*)?(?::=|=)\s*(?:\"[^\"]*\"|\d+|[\w.]+\s*\{)")
+        if decl.search(line): return "constant"
+        if CONST_DEF.search(line): return "constant"
         if DOC_LINE.search(line): return "text"
-        if not CODE_PUNCT.search(line) and len(line.split()) >= 5: return "text"
+        if not CODE_PUNCT.search(line):
+            toks = line.split()
+            if CJK.search(line): return "text"
+            if len(toks) >= 5 and sum(bool(re.fullmatch(r"[A-Za-z][a-z]+[.,;:]?", t)) for t in toks) / len(toks) >= 0.3: return "text"
+
         return "code"
     if IMPORT_LINE.search(line): return "code"
-    if TEXT_KW.search(line): return "text"
+    if PATH_STRING.fullmatch(line[span[0]+1:span[1]]): return "code"
+    if TEXT_KW.search(line) or TEST_ASSERT.search(line): return "text"
     if FUNCTIONAL.search(line): return "code"
     return "constant"
+
+def _evidence(line, rx, spans):
+    best = None
+    for m in rx.finditer(line):
+        ev = _one(line, m, spans)
+        if best is None or _RANK[ev] > _RANK[best]: best = ev
+    return best or "constant"
 
 def scan_file(text, lang, repo_id, path, file_id):
     libs = ";".join(k for k, r in LIBS.items() if r.search(text)) or "unknown"
@@ -97,21 +122,19 @@ def scan_file(text, lang, repo_id, path, file_id):
         line = _strip_trailing_comment(s, lang)
         if not line.strip(): continue
         spans = _string_spans(line)
-        hits = [(a, st, u, rx.search(line)) for a, st, u, rx in RULES]
-        hits = [(a, st, u, m) for a, st, u, m in hits if m]
+        hits = [(a, st, u, rx) for a, st, u, rx in RULES if rx.search(line)]
         if any(a == "Hybrid-PQ" for a, _, _, _ in hits):
             hits = [h for h in hits if h[0] not in HYBRID_SUPPRESSES]
-        for a, st, u, m in hits:
-            ev = _evidence(line, m.start(), spans)
+        for a, st, u, rx in hits:
+            ev = _evidence(line, rx, spans)
             d = agg.get(a)
             if d is None:
-                ks = KEYSIZE.search(line); cv = CURVE.search(line)
                 d = agg[a] = dict(repo_id=repo_id, file_id=file_id, file_path_hash=phash, language=lang, library=libs,
                     algorithm=a, usage=u, quantum_status=st, key_size=None, curve=None, first_line=lineno,
                     n_matches=0, n_code=0, n_text=0, n_constant=0, n_pem=0, evidence="",
                     is_vendored=vendored, is_crypto_impl=impl, snippet_audit_only=s[:200], _has_code=False)
-            d["n_matches"] += 1; d["n_" + ev if ev != "code" else "n_code"] += 1
-            if ev == "code" and not d["_has_code"]:       # prefer the first code line as the representative
+            d["n_matches"] += 1; d["n_" + ev] += 1
+            if ev == "code" and not d["_has_code"]:
                 ks = KEYSIZE.search(line); cv = CURVE.search(line)
                 d.update(first_line=lineno, snippet_audit_only=s[:200], _has_code=True)
                 if ks and a == "RSA": d["key_size"] = int(ks.group(1))
