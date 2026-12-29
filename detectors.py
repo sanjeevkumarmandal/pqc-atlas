@@ -1,4 +1,4 @@
-"""PQC-Atlas detector rules, v4. One finding per (file, algorithm), with evidence classification."""
+"""PQC-Atlas detector rules, v4.1. One finding per (file, algorithm), with evidence classification."""
 import re, hashlib
 
 I = re.I
@@ -63,7 +63,7 @@ def _strip_trailing_comment(line, lang):
     return line
 
 PEM = re.compile(r"-----(BEGIN|END)|^\s*(DEK-Info|Proc-Type)\b")
-IMPORT_LINE = re.compile(r"""^\s*((import|from|use|#include|extern crate|mod|pub mod|pub use)\b|require\s*\(|(const|var|let)\s+\w+\s*=\s*require\s*\(|(import\s+)?([\w.]+\s+)?"[^"\s]*[/.][^"\s]*"\s*$)""")
+IMPORT_LINE = re.compile(r"""^\s*((import|use|#include|extern crate|mod|pub mod|pub use)\b|from\s+\S+\s+import\b|require\s*\(|(const|var|let)\s+\w+\s*=\s*require\s*\(|(import\s+)?([\w.]+\s+)?"[^"\s]*[/.][^"\s]*"\s*$)""")
 TEXT_KW = re.compile(r"""(\bprint\w*|\bfprintf|\bputs|\blog(ger|ging)?\b|\bLOG\w*|\bconsole\.\w+|\becho\b|\bfmt\.\w+|\berrors?\.(New|Wrap\w*)|\braise\b|\bthrow\b|\bpanic\b|\bassert\w*|\bFatal\w*|\bWarn\w*|\bError\w*|\bformat!|\w+!\(|\bbail!|\bdescribe\b|\bit\b|\btest\b|\bBIO_printf|\bCRYPT_INFO|\bSo\b|\bDescription\b|\bShort\b|\bLong\b|\btitle\b|\babout\b|\bhelp\b|\bmessage\b|\bmsg\b|\btest_desc\b|\bbench_function\b|\bflag\.(String|Int|Bool)|\.Name|\bOC_DBG|\bDEBUG\w*)\s*[(:=!]""", re.I)
 TEST_ASSERT = re.compile(r"\b(assert|require|expect)\w*\s*[.(]", re.I)
 DOC_LINE = re.compile(r"^\s*(:param|@param|@return|[-*]\s+[A-Z]|#\[doc\b)")
@@ -75,12 +75,14 @@ TUPLE_VARIANT = re.compile(r"^\s*[A-Z]\w*\(\s*[\w:]+\s*\)\s*,?\s*$")      # Enum
 PATH_STRING = re.compile(r"[\w./@+-]+\.(c|h|cc|cpp|hpp|rs|go|py|java|js|ts|cs)")
 CONST_DEF = re.compile(r"^\s*(?:(?:pub|public|private|static|final|const)(?:\([\w:]+\))?\s+)+[A-Z][A-Z0-9_]*\s*(?::[^=]*)?=\s*[\"'\d]")
 CJK = re.compile(r"[\u4e00-\u9fff]")
+CIPHER_TOKEN = re.compile(r"[A-Z0-9]+(?:[-+:][A-Z0-9!]+){2,}")
 CODE_PUNCT = re.compile(r"[(){};=<>]")
 _RANK = {"code": 3, "constant": 2, "text": 1, "pem": 0}
 
 def _one(line, m, spans):
     pos = m.start()
     if PEM.search(line): return "pem"
+    if any(t.start() <= pos < t.end() for t in CIPHER_TOKEN.finditer(line)): return "constant"
     span = next(((a, b) for a, b in spans if a <= pos <= b), None)
     if span is None:
         if ENUM_LINE.search(line) or TABLE_LINE.search(line) or BARE_IDENT.search(line) or TUPLE_VARIANT.search(line): return "constant"
@@ -93,6 +95,8 @@ def _one(line, m, spans):
             toks = line.split()
             if CJK.search(line): return "text"
             if len(toks) >= 5 and sum(bool(re.fullmatch(r"[A-Za-z][a-z]+[.,;:]?", t)) for t in toks) / len(toks) >= 0.3: return "text"
+        toks = line.split()
+        if len(toks) >= 9 and not re.search(r"[{};=]", line) and sum(bool(re.fullmatch(r"[A-Za-z][a-z]+[.,;:]?", t)) for t in toks) / len(toks) >= 0.6: return "text"
 
         return "code"
     if IMPORT_LINE.search(line): return "code"
